@@ -460,8 +460,13 @@ main() {
         esac
     done
 
-    ensure_session "$id" "$wt_path" || die "failed to create session '$id'"
-    enter_session  "$id"
+    # tmux silently rewrites "." to "_" in session names, so an id with a dot
+    # (e.g. repo "nzkj.github.io") must be sanitized before we create/attach —
+    # otherwise we create "nzkj_github_io" but keep addressing "nzkj.github.io"
+    # and never find it again.
+    local session=${id//./_}
+    ensure_session "$session" "$wt_path" || die "failed to create session '$session'"
+    enter_session  "$session"
 }
 
 # Only run main when executed directly. Sourced from bin/tms-bench, this
