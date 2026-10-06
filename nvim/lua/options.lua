@@ -205,6 +205,29 @@ vim.keymap.set("n", "<C-p>", "<cmd>cprev<CR>zz")
 -- Open Oil file explorer (C-c to close)
 vim.keymap.set("n", "<leader>o", "<cmd>Oil<CR>", { desc = "[O]il", silent = true })
 
+-- Open Markdown files in Obsidian
+vim.api.nvim_create_autocmd("FileType", {
+	pattern = "markdown",
+	callback = function(event)
+		vim.keymap.set("n", "<leader>m", function()
+			local path = vim.api.nvim_buf_get_name(event.buf)
+			local obsidian_cli = "/Applications/Obsidian.app/Contents/MacOS/obsidian-cli"
+
+			vim.system({ obsidian_cli, "tab:open" }, { text = true }, function(result)
+				vim.schedule(function()
+					if result.code ~= 0 then
+						local message = vim.trim(result.stderr or "")
+						vim.notify("Could not open a new Obsidian tab: " .. message, vim.log.levels.ERROR)
+						return
+					end
+
+					vim.system({ "open", "-a", "Obsidian", path })
+				end)
+			end)
+		end, { buffer = event.buf, desc = "Open in Obsidian" })
+	end,
+})
+
 -- Switch between marks more easily
 vim.keymap.set("n", "<M-t>", "`tzz", { noremap = true, silent = true })
 vim.keymap.set("n", "<M-s>", "`szz", { noremap = true, silent = true })
