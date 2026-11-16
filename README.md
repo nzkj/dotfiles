@@ -6,7 +6,7 @@ My config.
 
 - **`.bashrc`/`.zshrc`, `.tmux.conf`** - shell and TMUX config.
 - **`nvim/`** - Neovim config (`init.lua` + `lua/` for plugins and options).
-- **`bin/`** - scripts I use day-to-day. `tms` for TMUX worktree sessions, `claudes` for Claude Code session picking.
+- **`bin/`** - scripts I use day-to-day. `tms` for TMUX worktree sessions, `claudes` for Claude Code session picking, and `codexes` for Codex pane picking.
 - **`claude/`** - Claude Code settings, hooks, keybindings, and statusline.
 - **`macOS/`** - Mac-specific bits: Ghostty (terminal), Aerospace (window manager), and a few Library files.
 
@@ -45,3 +45,20 @@ Same idea but for Claude Code instances. `claudes` (bound to `Opt+/`) lists ever
 ```
 
 `?` blocked on me, `▶` running, `✓` idle.
+
+### codexes
+
+To use `codexes` with `Opt+/`, change `claudes` to `codexes` in the popup binding in `.tmux.conf`. `codexes` lists tmux panes whose foreground command is `codex`. Pick one and you're switched to its pane. The picker refreshes every second, previews the pane's scrollback, and supports Tab completion of project/worktree names. Separate columns show the state, tmux session, window number, pane number within that window, and Codex session name (as shown in `/resume`), or `—` when unavailable.
+
+```
+STATE       TMUX SESSION                  WINDOW  PANE  SESSION NAME
+? question  dotfiles                           3     1  Review picker layout
+▶ running   example-project-1                  3     1  Fix startup error
+✓ idle      example-project-1/feature-a        3     1  Add search filters
+```
+
+States come from the existing local Codex app-server daemon: `? question` or `? approval` when waiting for input, `▶ running`, `✓ idle`, and `! error`. Waiting panes sort first, followed by errors, running panes, idle panes, and `~ unknown`.
+
+The picker matches loaded threads using a thread ID in the pane title when available, otherwise a unique thread name and working directory. It falls back to the directory only when exactly one Codex pane and one loaded thread use it. Ambiguous matches and unavailable daemons show `unknown`. State tracking requires threads loaded in the shared daemon; it cannot query a separate `--no-daemon` instance. It never starts or resumes threads and does not include Codex instances outside tmux.
+
+Go 1.25+ is required for the first run, which builds the state helper and downloads its WebSocket dependency. The executable is cached under `${XDG_CACHE_HOME:-~/.cache}/codexes/` and rebuilt automatically when its source changes. No Codex hooks or configuration changes are needed.

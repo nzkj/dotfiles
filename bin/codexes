@@ -1,0 +1,249 @@
+#!/usr/bin/env zsh
+# codexes — pick a running Codex tmux pane and switch to it.
+# tmux identifies panes; the existing Codex daemon supplies runtime states.
+
+emulate -L zsh
+setopt extended_glob no_aliases
+
+PROJECTS_ROOT="${HOME}/projects"
+WORKTREES_ROOT="${HOME}/worktrees"
+
+if [[ "$0" == */* ]]; then
+    SCRIPT=${0:A}
+else
+    SCRIPT=$(whence -p "$0" 2>/dev/null || print -- "$0")
+fi
+
+die() { print -u2 -- "codexes: $*"; exit 1; }
+
+STATE_SOURCE="${SCRIPT:h:h}/tools/codexes-state"
+STATE_BINARY="${XDG_CACHE_HOME:-$HOME/.cache}/codexes/state"
+
+# Build once, rebuilding when the helper changes. Publish atomically so
+# simultaneous pickers never execute a partially written binary.
+ensure_state_binary() {
+    local source fresh=1
+    if [[ -x "$STATE_BINARY" ]]; then
+        for source in "$STATE_SOURCE"/main.go "$STATE_SOURCE"/go.mod "$STATE_SOURCE"/go.sum; do
+            [[ "$source" -nt "$STATE_BINARY" ]] && fresh=0
+        done
+        (( fresh )) && return 0
+    fi
+    command -v go >/dev/null || die "go is required to build the state helper"
+    mkdir -p "${STATE_BINARY:h}" || return 1
+    local tmp
+    tmp=$(mktemp "${STATE_BINARY}.XXXXXX") || return 1
+    if go -C "$STATE_SOURCE" build -o "$tmp" .; then
+        mv -f "$tmp" "$STATE_BINARY"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+id_from_cwd() {
+    local cwd=$1
+    if [[ "$cwd" == "$WORKTREES_ROOT"/*/* ]]; then
+        print -r -- "${cwd#$WORKTREES_ROOT/}"
+    elif [[ "$cwd" == "$PROJECTS_ROOT"/* ]]; then
+        local rest=${cwd#$PROJECTS_ROOT/}
+        print -r -- "${rest%%/*}"
+    else
+        print -r -- "${cwd/#$HOME/~}"
+    fi
+}
+
+# First row is the column header. Data fields: display, pane ID,
+# session:window, completion ID. Pane numbers are local to each window;
+# pane IDs (%N) identify panes across the entire tmux server.
+print_rows() {
+    ensure_state_binary || return 1
+    local pane_data
+    pane_data=$(tmux list-panes -a -F '#{pane_id}'$'\t''#{session_name}'$'\t''#{window_index}'$'\t''#{pane_current_command}'$'\t''#{pane_current_path}'$'\t''#{pane_title}'$'\t''#{pane_index}') || return 1
+    local -A states names
+    local pane s name
+    while IFS=$'\t' read -r pane s name; do
+        if [[ -n "$pane" ]]; then
+            states[$pane]=$s
+            names[$pane]=$name
+        fi
+    done < <(print -r -- "$pane_data" | awk -F'\t' '$4 == "codex" { print $1 "\t" $5 "\t" $6 }' | "$STATE_BINARY" 2>/dev/null)
+
+    local sess widx cmd cwd title pidx id marker priority session_width=12
+    while IFS=$'\t' read -r pane sess widx cmd cwd title pidx; do
+        [[ "$cmd" == codex ]] || continue
+        (( ${#sess} > session_width )) && session_width=${#sess}
+    done <<< "$pane_data"
+
+    printf '%-10s  %-*s  %6s  %4s  %s\n' \
+        'STATE' "$session_width" 'TMUX SESSION' 'WINDOW' 'PANE' 'SESSION NAME'
+    {
+        while IFS=$'\t' read -r pane sess widx cmd cwd title pidx; do
+            [[ "$cmd" == codex ]] || continue
+            id=$(id_from_cwd "$cwd")
+            s=${states[$pane]:-unknown}
+            case "$s" in
+                question|approval) marker='?'; priority=0 ;;
+                error) marker='!'; priority=1 ;;
+                running) marker='▶'; priority=2 ;;
+                idle) marker='✓'; priority=3 ;;
+                *) marker='~'; priority=4 ;;
+            esac
+            printf '%s\t%s %-8s  %-*s  %6s  %4s  %s\t%s\t%s:%s\t%s\n' \
+                "$priority" "$marker" "$s" "$session_width" "$sess" "$widx" "$pidx" "${names[$pane]:-—}" "$pane" "$sess" "$widx" "$id"
+        done <<< "$pane_data"
+    } | sort -s -t$'\t' -k1,1n | cut -f2-
+}
+
+# --- main --------------------------------------------------------------------
+
+main() {
+    command -v tmux >/dev/null || die "tmux not found"
+    command -v fzf  >/dev/null || die "fzf not found"
+    command -v curl >/dev/null || die "curl not found"
+    ensure_state_binary || die "could not build the state helper"
+
+    # `-S -` captures the FULL scrollback so the user can scroll up through
+    # the entire pane history. The capture only runs for the row currently
+    # focused in fzf, so the cost is paid once per row visit — not upfront
+    # for every session in the list.
+    # Preview is placed below the list so it gets the terminal's full width,
+    # which is the closest match to the source pane's width — important
+    # because box-drawing chars only line up at matching width.
+    local preview_cmd='tmux capture-pane -t {2} -p -e -S -'
+
+    # Hoisted (not local) so the EXIT trap — which fires after main() has
+    # returned and locals have been torn down — still sees them.
+    typeset -g CODEXES_PORT_FILE CODEXES_SEL_FILE CODEXES_POLLER_PID
+    CODEXES_PORT_FILE=$(mktemp -t codexes-port.XXXXXX)
+    CODEXES_SEL_FILE=$(mktemp -t codexes-sel.XXXXXX)
+    CODEXES_POLLER_PID=""
+
+    cleanup() {
+        [[ -n "$CODEXES_POLLER_PID" ]] && kill "$CODEXES_POLLER_PID" 2>/dev/null
+        rm -f "$CODEXES_PORT_FILE" "$CODEXES_SEL_FILE"
+    }
+    trap cleanup EXIT INT TERM
+
+    # Start the poller before fzf so fzf can run in the foreground and own
+    # the terminal cleanly — backgrounding fzf made the tty handoff on Esc
+    # flaky (parent shell wouldn't accept input until another key arrived).
+    # The poller waits for fzf to publish its port via the `start` bind
+    # below, then POSTs a `reload` every second until the curl call fails
+    # (which happens once fzf exits and the listener is gone).
+    (
+        local port="" tries=0
+        while [[ -z "$port" ]] && (( tries++ < 100 )); do
+            sleep 0.05
+            [[ -s "$CODEXES_PORT_FILE" ]] && port=$(<"$CODEXES_PORT_FILE")
+        done
+        [[ -z "$port" ]] && exit 0
+        while sleep 1; do
+            curl -s --max-time 1 "localhost:$port" \
+                -d "reload(${(q)SCRIPT} --list)" >/dev/null 2>&1 || break
+        done
+    ) &
+    CODEXES_POLLER_PID=$!
+
+    # Feed initial rows via stdin (not `start:reload`). With start:reload the
+    # picker opened instantly but stayed empty until the next event tick — on
+    # a fresh picker that meant the user saw a blank list for ~1s, until the
+    # poller below fired its first reload. Piping makes the first frame
+    # already-populated.
+    # fzf reads keys from /dev/tty regardless of stdin, so reading the row
+    # list from a pipe is safe — the user still interacts normally.
+    print_rows | fzf --listen 0 \
+        --ansi \
+        --with-nth=1 \
+        --header-lines=1 \
+        --delimiter=$'\t' \
+        --track \
+        --id-nth=2 \
+        --no-multi \
+        --cycle \
+        --scheme=path \
+        --prompt='codexes> ' \
+        --preview="$preview_cmd" \
+        --preview-window='down,70%' \
+        --layout=reverse \
+        --bind "start:execute-silent(echo \$FZF_PORT > $CODEXES_PORT_FILE)" \
+        --bind "focus:transform(${(q)SCRIPT} --preview-window-action {2})" \
+        --bind "load:transform(${(q)SCRIPT} --preview-window-action {2})" \
+        --bind "tab:transform-query(${(q)SCRIPT} --complete {q})" \
+        > "$CODEXES_SEL_FILE"
+
+    local selected
+    selected=$(<"$CODEXES_SEL_FILE")
+
+    [[ -z "$selected" ]] && exit 0
+
+    # Row format: <display>\t<pane_id>\t<target>\t<completion_id>
+    local rest=${selected#*$'\t'}                  # strip display
+    local pane_id=${rest%%$'\t'*}; rest=${rest#*$'\t'}
+    local target=${rest%%$'\t'*};  rest=${rest#*$'\t'}
+
+    # Target the pane explicitly: if another pane in the same window is
+    # zoomed, switching to just the window leaves the zoomed pane covering
+    # ours. select-pane auto-unzooms when the target pane differs from the
+    # zoomed one.
+    tmux select-pane -t "$pane_id" || die "select-pane failed"
+
+    if [[ -n "${TMUX:-}" ]]; then
+        tmux switch-client -t "$target" || die "switch-client failed"
+    else
+        tmux select-window -t "$target"
+        tmux attach -t "${target%%:*}"
+    fi
+}
+
+# --- entry -------------------------------------------------------------------
+
+if [[ "${1:-}" == "--list" ]]; then
+    print_rows
+    exit $?
+fi
+
+# Extend the query to the longest common prefix of every id starting with
+# {q}, like zsh's cd-completion. Wired up via `tab:transform-query(...)` so
+# each tab press in the picker grows the query as far as it can without
+# ambiguity. Prefix-only matching (not fuzzy) — the goal is "fill the safe
+# bit", which fuzzy LCP doesn't give. Re-runs `print_rows` rather than
+# caching; tab is rare enough that the cost doesn't matter.
+if [[ "${1:-}" == "--complete" ]]; then
+    q=${2:-}
+    print_rows | awk -F'\t' -v q="$q" '
+        NR == 1 { next }
+        # Field 4 is the bare id (e.g. "dotfiles" or
+        # "example-project-1/feature-a"); see print_rows.
+        { id = $4 }
+        substr(id, 1, length(q)) != q { next }
+        n == 0 { lcp = id; n = 1; next }
+        {
+            ml = length(lcp); il = length(id); m = (ml < il) ? ml : il
+            i = 1
+            while (i <= m && substr(lcp, i, 1) == substr(id, i, 1)) i++
+            lcp = substr(lcp, 1, i-1)
+            n++
+        }
+        END { print (n == 0 ? q : lcp) }
+    '
+    exit 0
+fi
+
+# Emit an fzf `change-preview-window` action for the focused pane, scrolled to
+# the last non-blank line so the preview opens at the bottom (most recent
+# output). Wired up via fzf's `transform(...)` action — fzf executes whatever
+# action sequence we print here. Called lazily on focus change so the cost is
+# only paid for the row fzf is actually showing, not all 25 upfront.
+if [[ "${1:-}" == "--preview-window-action" ]]; then
+    pane=${2:-}
+    if [[ -z "$pane" || "$pane" == "NONE" ]]; then
+        print -- "change-preview-window(down,70%)"
+    else
+        n=$(tmux capture-pane -t "$pane" -p -S - 2>/dev/null | awk 'NF{n=NR} END{print n+0}')
+        print -- "change-preview-window(down,70%,+${n}-/1)"
+    fi
+    exit 0
+fi
+
+main "$@"
