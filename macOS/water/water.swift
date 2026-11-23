@@ -13,6 +13,7 @@ class WaterApp: NSObject, NSMenuDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let countdownItem = NSMenuItem(title: "Next reminder in --:--", action: nil, keyEquivalent: "")
     var nextReminder = Date().addingTimeInterval(INTERVAL)
+    var reminderTimer: Timer?
     var menuTimer: Timer?
 
     override init() {
@@ -38,16 +39,35 @@ class WaterApp: NSObject, NSMenuDelegate {
         }
 
         setOK()
-        Timer.scheduledTimer(timeInterval: INTERVAL, target: self, selector: #selector(remind), userInfo: nil, repeats: true)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.checkReminder()
+        }
+        checkReminder()
     }
 
     func setOK() {
         statusItem.button?.contentTintColor = nil // default menu bar color
     }
 
-    @objc func remind() {
+    @objc func checkReminder() {
+        let now = Date()
+        if nextReminder <= now {
+            nextReminder = now.addingTimeInterval(INTERVAL)
+            remind()
+        }
+
+        // Rearm against the wall-clock deadline after wake or a delayed timer.
+        reminderTimer?.invalidate()
+        let timer = Timer(fireAt: nextReminder, interval: 0, target: self, selector: #selector(checkReminder),
+                          userInfo: nil, repeats: false)
+        RunLoop.main.add(timer, forMode: .common)
+        reminderTimer = timer
+    }
+
+    func remind() {
         statusItem.button?.contentTintColor = .systemRed // red until you confirm
-        nextReminder = Date().addingTimeInterval(INTERVAL)
         let script = "display notification \"Time to drink water 💧\" with title \"Hydrate\" sound name \"Glass\""
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -74,6 +94,9 @@ class WaterApp: NSObject, NSMenuDelegate {
     }
 
     @objc func updateCountdown() {
+        if nextReminder <= Date() {
+            checkReminder()
+        }
         let remaining = max(0, Int(nextReminder.timeIntervalSinceNow.rounded()))
         countdownItem.title = String(format: "Next reminder in %d:%02d", remaining / 60, remaining % 60)
     }
