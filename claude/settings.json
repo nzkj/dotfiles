@@ -1,5 +1,6 @@
 {
   "model": "opus",
+  "attribution": { "commit": "", "pr": "" },
   "tui": "default",
   "theme": "auto",
   "statusLine": {
