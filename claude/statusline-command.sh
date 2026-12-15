@@ -1,33 +1,19 @@
 #!/usr/bin/env bash
+# Prints: <model> <effort> <branch> (<ctx%>) · <session name>
 
 input=$(cat)
-model=$(echo "$input" | jq -r '.model.display_name')
-cwd=$(echo "$input" | jq -r '.workspace.current_dir')
-used=$(echo "$input" | jq -r '.context_window.used_percentage // empty')
-
-# Git branch
+model=$(jq -r '.model.display_name' <<<"$input")
+effort=$(jq -r '.effort.level // empty' <<<"$input")
+cwd=$(jq -r '.workspace.current_dir' <<<"$input")
+used=$(jq -r '.context_window.used_percentage // empty' <<<"$input")
+name=$(jq -r '.session_name // empty' <<<"$input")
 branch=$(GIT_OPTIONAL_LOCKS=0 git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null)
 
-# Git diff stats (lines added/removed in working tree + index vs HEAD)
-diff_stat=$(GIT_OPTIONAL_LOCKS=0 git -C "$cwd" diff --shortstat HEAD 2>/dev/null)
-added=$(echo "$diff_stat" | grep -oE '[0-9]+ insertion' | grep -oE '[0-9]+')
-removed=$(echo "$diff_stat" | grep -oE '[0-9]+ deletion' | grep -oE '[0-9]+')
+yellow=$'\e[33m' green=$'\e[32m' purple=$'\e[35m' gray=$'\e[90m' reset=$'\e[0m'
 
-# Build output
-out="$model"
-
-if [ -n "$branch" ]; then
-    out="$out | $branch"
-fi
-
-if [ -n "$added" ] || [ -n "$removed" ]; then
-    added=${added:-0}
-    removed=${removed:-0}
-    out="$out | +${added}/-${removed}"
-fi
-
-if [ -n "$used" ]; then
-    printf "%s | ctx: %.0f%% used" "$out" "$used"
-else
-    printf "%s" "$out"
-fi
+out="${yellow}${model}${reset}"
+[ -n "$effort" ] && out="$out $effort"
+[ -n "$branch" ] && out="$out ${green}${branch}${reset}"
+[ -n "$used" ] && out="$out ${purple}($(printf '%.0f' "$used")%)${reset}"
+[ -n "$name" ] && out="$out ${gray}· ${name}${reset}"
+printf '%s' "$out"

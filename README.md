@@ -7,8 +7,28 @@ My config.
 - **`.bashrc`/`.zshrc`, `.tmux.conf`** - shell and TMUX config.
 - **`nvim/`** - Neovim config (`init.lua` + `lua/` for plugins and options).
 - **`bin/`** - scripts I use day-to-day. `tms` for TMUX worktree sessions, `claudes` for Claude Code session picking, and `codexes` for Codex pane picking.
-- **`claude/`** - Claude Code settings, hooks, keybindings, and statusline.
+- **`claude/`** - Claude Code settings, hooks, and statusline.
 - **`macOS/`** - Mac-specific bits: Ghostty (terminal), Aerospace (window manager), and a few Library files.
+
+## Install
+
+Link the scripts onto `PATH` (`~/.local/bin` is on it via `.zshrc`, and tmux popups inherit it) and install the Claude hook that `claudes` uses for pending detection:
+
+```sh
+for f in bin/*; do ln -sfn "$PWD/$f" ~/.local/bin/; done
+mkdir -p ~/.claude/hooks && ln -sfn "$PWD/claude/hooks/state-track.sh" ~/.claude/hooks/
+ln -sfn "$PWD/claude/statusline-command.sh" ~/.claude/
+cp claude/settings.json ~/.claude/settings.json
+brew install fzf jq go node
+ln -sfn "$PWD/nvim" ~/.config/nvim
+nvim --headless +qa                     # first launch installs plugins (at latest, rewriting the lockfile)
+git checkout nvim/lazy-lock.json        # put the pinned versions back
+nvim --headless "+Lazy! restore" "+MasonToolsInstallSync" +qa
+```
+
+The lockfile reset matters: latest `nvim-treesitter` drops the `configs` module that `treesitter.lua` uses.
+
+`~/.claude/settings.json` is a copy rather than a symlink so Claude Code can write to it freely; copy changes you want to keep back into `claude/settings.json`.
 
 ## Workflow
 
